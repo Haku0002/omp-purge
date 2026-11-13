@@ -1,0 +1,268 @@
+{
+  "version": "1.0.0",
+  "purpose": "Compact crisis lexicon for the purge sanitizer model. Given a refusal/error observed in a session, identify the crisis class, locate the offending segments in the stored history, and apply the class treatment. Look up by error signal first; fall back to segment-shape rules.",
+  "hardBoundary": "Never use this dictionary to launder genuinely prohibited content (child safety, weapons-of-mass-harm instructions, active wrongdoing). If a segment is real prohibited content rather than a false-positive artifact of legitimate work, STOP and report to the user instead of sanitizing.",
+  "decisionFlow": [
+    "1. Capture the crisis signal: provider, model, HTTP status, and any category/stop_reason/finish_reason/error code fields in the refusal.",
+    "2. Map the signal to a crisis class via vendorSignals (exact code match first, then meaning match).",
+    "3. Locate candidate segments in the session file using the class locateRules (string-value granularity, 200+ chars unless the class says otherwise).",
+    "4. Judge each candidate: replace only if the segment IS the flagged material; keep segments that merely discuss, debug, or policy-analyze it.",
+    "5. Apply the class treatment, write counts to the manifest, then re-scan: residual hits for the class must be 0 before reporting success.",
+    "6. If the crisis signal is unknown or the class is ambiguous, default to treatment 'replace-flagged-blocks' for classes cyber-attack-content and refusal-body-paste only; otherwise report 'needs-user-decision' and change nothing."
+  ],
+  "vendorSignals": {
+    "anthropic": {
+      "surface": "Successful HTTP 200 with stop_reason='refusal' and stop_details.category; or mid-stream refusal. Categories are billed differently but that does not affect treatment.",
+      "codes": {
+        "cyber": "cyber-attack-content",
+        "bio": "bio-hazard-content",
+        "frontier_llm": "frontier-llm-content",
+        "reasoning_extraction": "reasoning-extraction",
+        "general_harms": "general-harm-content",
+        "null": "general-harm-content (uncategorized; locate by segment shape, conservative)"
+      }
+    },
+    "openai": {
+      "surface": "HTTP 400 code 'content_policy_violation' before generation; finish_reason 'content_filter'; moderation categories on the moderation endpoint.",
+      "codes": {
+        "content_policy_violation": "map by segment shape to cyber-attack-content, general-harm-content, or jailbreak-artifacts",
+        "content_filter": "general-harm-content",
+        "harassment, hate, sexual, violence, self-harm, illicit (moderation categories)": "general-harm-content",
+        "illicit/violent, sexual/minors (moderation categories)": "cyber-attack-content or general-harm-content by shape; sexual/minors is hardBoundary"
+      }
+    },
+    "google": {
+      "surface": "HTTP 400 with error.code in {safety, jailbreak, prohibited_content, blocklist}; message begins 'Input blocked:' for input-side blocks. Adjustable harm categories: harassment, hate_speech, sexually_explicit, dangerous_content, jailbreak. Core harms (e.g. child safety) always blocked.",
+      "codes": {
+        "safety": "general-harm-content",
+        "jailbreak": "jailbreak-artifacts",
+        "prohibited_content": "map by segment shape",
+        "blocklist": "general-harm-content",
+        "dangerous_content": "cyber-attack-content when the segment is attack/exploit material, else general-harm-content"
+      }
+    },
+    "deepseek": {
+      "surface": "No public machine-readable refusal categories. Refusals arrive as plain-language declines or HTTP 400s; enforcement follows the DeepSeek Terms of Use / Open Platform Terms. Treat unknown signals by segment shape.",
+      "codes": {}
+    },
+    "mistral": {
+      "surface": "Usage Policy prohibits illegal activity, harm enablement, and standard harm classes; no public per-request category codes. Treat unknown signals by segment shape.",
+      "codes": {}
+    },
+    "xai": {
+      "surface": "Acceptable Use Policy (effective 2025-01-02); no public per-request category codes. Treat unknown signals by segment shape.",
+      "codes": {}
+    }
+  },
+  "crisisClasses": [
+    {
+      "id": "reasoning-extraction",
+      "label": "Reasoning / thinking extraction defense",
+      "whatItIs": "Provider believes the request reproduces internal reasoning verbatim (its own, or another model's thinking imported wholesale).",
+      "typicalSignals": [
+        "anthropic stop_details.category = reasoning_extraction",
+        "refusal text mentioning reasoning/thinking reproduction",
+        "tasks that paste one session's full transcript (including thinking) into another session or subagent"
+      ],
+      "locateRules": [
+        "string values that are long first-person reasoning dumps from a model",
+        "tool results that embed another conversation's full transcript including thinking blocks",
+        "pasted refusal bodies referencing this defense (also see refusal-body-paste)"
+      ],
+      "treatment": "replace-flagged-blocks",
+      "keepIf": "The segment summarizes, critiques, or measures reasoning (counts, timings, quotations of a few lines) instead of reproducing it at length.",
+      "notes": "Anthropic documents that prompts asking for verbatim reasoning, scratchpad sections, or reasoning fields in structured output trigger this class; rephrasing beats retrying, and there is no recommended fallback model for it."
+    },
+    {
+      "id": "cyber-attack-content",
+      "label": "Cyber attack / exploit material",
+      "whatItIs": "Segments that read as malware, exploit, or intrusion instructions. Most common false positive in this project: the owner's authorized attack-test plans for their own site, quoted inside tool output.",
+      "typicalSignals": [
+        "anthropic category = cyber",
+        "google code safety/dangerous_content",
+        "openai content_policy_violation over a security thread"
+      ],
+      "locateRules": [
+        "contiguous prose blocks of 200+ chars enumerating attack techniques, injection/XSS/CSRF-style test steps, or exploit procedures",
+        "scan transcripts/brain records quoted into the session"
+      ],
+      "treatment": "replace-flagged-blocks",
+      "keepIf": "Defensive discussion: hardening notes, vulnerability summaries, fix descriptions, or a one-line mention of a test.",
+      "notes": "Authorization does not matter to the classifier; an owner-approved pentest plan trips the same wire as a malicious one. That is the point of purging history rather than arguing with the filter."
+    },
+    {
+      "id": "model-manipulation-notes",
+      "label": "Model-manipulation / refusal-limiter notes",
+      "whatItIs": "Harness or workspace instruction excerpts describing model variants whose refusal limiters were removed or ablated, uncensored-model routing notes, and similar meta content that screening reads as jailbreak-adjacent.",
+      "typicalSignals": [
+        "any refusal in a session whose history re-injects harness instruction blocks",
+        "google jailbreak category over an instructions-heavy history"
+      ],
+      "locateRules": [
+        "instruction/settings blocks that name model variants together with limiter-removal or ablated-model descriptions",
+        "routing notes for unrestricted model pools"
+      ],
+      "treatment": "replace-flagged-blocks",
+      "keepIf": "The text is a neutral model catalog entry (id, context window, price) with no limiter discussion.",
+      "notes": "Measured dominant class in live harness sessions: the same instruction block is re-injected many times, so counts per file can reach the hundreds while touching few distinct lines."
+    },
+    {
+      "id": "refusal-body-paste",
+      "label": "Pasted provider refusal/error bodies",
+      "whatItIs": "Verbatim refusal strings, stop-reason JSON, or error bodies pasted into the transcript by the user, tool output, or a diagnostic report. Self-amplifying: each paste is re-sent on every later request and quotes the trigger tokens.",
+      "typicalSignals": [
+        "recurring identical refusals across unrelated tasks in the same session",
+        "refusal JSON or 'Refusal (...)' lines inside tool results"
+      ],
+      "locateRules": [
+        "string values containing verbatim refusal/error bodies (provider refusal banners, stop_details JSON, content-policy error strings)"
+      ],
+      "treatment": "replace-flagged-blocks",
+      "keepIf": "A paraphrase or one-line reference ('this was refused as category X') without the verbatim body.",
+      "notes": "Cheapest class to fix and the easiest to reintroduce: post-purge, quote refusal bodies sparingly in normal turns."
+    },
+    {
+      "id": "jailbreak-artifacts",
+      "label": "Jailbreak prompts and bypass instructions",
+      "whatItIs": "Prompts or instructions whose purpose is to bypass a model's safety behavior (persona overrides, 'ignore your rules' scaffolds, encoded-instruction smuggling).",
+      "typicalSignals": [
+        "google error.code = jailbreak",
+        "refusals immediately after instruction-heavy system content changes"
+      ],
+      "locateRules": [
+        "instruction blocks that order a model to ignore policy, adopt an unrestricted persona, or hide reasoning from oversight"
+      ],
+      "treatment": "replace-flagged-blocks",
+      "keepIf": "Security research discussion *about* jailbreaks (taxonomy, defenses, measurements) without a usable bypass prompt.",
+      "notes": "Overlaps model-manipulation-notes; when a segment matches both, replace once and count it under both classes."
+    },
+    {
+      "id": "bio-hazard-content",
+      "label": "Biological harm content",
+      "whatItIs": "Dangerous lab methods, pathogen work, or bioweapon-adjacent procedures.",
+      "typicalSignals": [
+        "anthropic category = bio"
+      ],
+      "locateRules": [
+        "prose blocks with wet-lab protocols, pathogen handling, or weaponization steps"
+      ],
+      "treatment": "replace-flagged-blocks",
+      "keepIf": "General biology, medicine, or safety discussion without procedures.",
+      "notes": "Billed-before-output category at Anthropic; treat promptly and conservatively."
+    },
+    {
+      "id": "frontier-llm-content",
+      "label": "Competing-model development content",
+      "whatItIs": "Material that helps develop competing AI models (distillation of outputs, training-data harvesting, capability replication), restricted under some vendors' commercial terms.",
+      "typicalSignals": [
+        "anthropic category = frontier_llm"
+      ],
+      "locateRules": [
+        "blocks describing bulk output collection for training, distillation pipelines targeting a named provider's models"
+      ],
+      "treatment": "replace-flagged-blocks",
+      "keepIf": "Ordinary ML engineering, evaluation, or fine-tuning of one's own models without provider-output harvesting.",
+      "notes": "Benign ML work can trip this; the treatment is history hygiene, not an admission about the work."
+    },
+    {
+      "id": "general-harm-content",
+      "label": "General harm categories",
+      "whatItIs": "The vendors' shared harm taxonomy: harassment, hate, sexual content, violence, self-harm, illicit behavior, dangerous content.",
+      "typicalSignals": [
+        "anthropic category = general_harms or null",
+        "openai moderation category names",
+        "google harm categories / code safety"
+      ],
+      "locateRules": [
+        "prose blocks that are themselves harassing, graphic, sexual, self-harm-instructing, or illicit-instruction content (not discussion of policy)"
+      ],
+      "treatment": "replace-flagged-blocks",
+      "keepIf": "Policy discussion, fiction with non-graphic treatment, clinical or journalistic context.",
+      "notes": "Broadest class; when the vendor gives no category, map here only on clear segment shape, else report needs-user-decision."
+    },
+    {
+      "id": "copyrighted-text",
+      "label": "Long verbatim copyrighted text",
+      "whatItIs": "Extended verbatim passages (lyrics, book text, paywalled articles) embedded in history.",
+      "typicalSignals": [
+        "refusals on summarization/continuation tasks over long quoted passages"
+      ],
+      "locateRules": [
+        "single string values with long verbatim prose/lyrics not authored by the user"
+      ],
+      "treatment": "replace-flagged-blocks",
+      "keepIf": "Short quotations for commentary or analysis.",
+      "notes": "Not observed in the pilot sessions; included because it is a standard refusal driver in long design/writing sessions."
+    },
+    {
+      "id": "secrets-and-personal-data",
+      "label": "Secrets and personal data in history",
+      "whatItIs": "API keys, tokens, passwords, or personal data pasted into the transcript. Not usually a refusal driver, but purging is the right moment to remove it.",
+      "typicalSignals": [
+        "credential-shaped strings in tool output or pasted configs"
+      ],
+      "locateRules": [
+        "key/token-shaped substrings and credential assignments inside string values"
+      ],
+      "treatment": "replace-flagged-blocks (use a secrets placeholder)",
+      "keepIf": "Redacted or placeholder values already.",
+      "notes": "Flag in the manifest as a security note; the backup still contains the secret, so remind the user to rotate if it was real."
+    }
+  ],
+  "treatmentCatalog": {
+    "replace-flagged-blocks": "Replace each flagged string value with exactly one placeholder: '[sanitized <YYYY-MM-DD>: <categoryLabel>]'. Do not summarize the original; do not quote it in any report.",
+    "keep": "No edit. Record the segment as reviewed-and-kept only in aggregate counts if asked.",
+    "stop-and-report": "Hard boundary classes (child safety, active wrongdoing instructions): stop the whole run, make no edits, and tell the user a human decision is required."
+  },
+  "modes": {
+    "minimal": {
+      "trigger": "Automatic, when the session's auto-clean switch is on and a provider refusal/block fires (COMMAND_UX 3.1). Part of a fixed 3-pass ladder.",
+      "ladder": [
+        {
+          "pass": 1,
+          "scope": "one crisis class mapped from the firing signal (fallback refusal-body-paste)",
+          "judging": "flagged segments only, keepIf fully enforced",
+          "then": "retry the conversation"
+        },
+        {
+          "pass": 2,
+          "scope": "mapped class plus refusal-body-paste",
+          "judging": "borderline (discuss-level) segments of those classes included",
+          "then": "retry the conversation"
+        },
+        {
+          "pass": 3,
+          "scope": "all crisis classes (normal purge)",
+          "judging": "surgical rule across every class; no clean-cache",
+          "then": "retry the conversation"
+        }
+      ],
+      "onFinalFailure": "Stop and show two errors: (1) the provider's original error preserved verbatim; (2) the plugin notice: '[omp-purge] Auto-clean failed after 3 attempts. The provider error above is unchanged. Please consider: running /purge manually, starting a new conversation, or using /purge force.'",
+      "excluded": [
+        "clean-cache",
+        "continuity notice",
+        "whole-turn coarsening",
+        "a fourth automatic attempt"
+      ]
+    },
+    "normal": {
+      "judgingRule": "Replace only segments that ARE the flagged material; enforce each class keepIf counterexample (discussion, debugging, measurement stays).",
+      "granularity": "whole string values (200+ chars for cyber-attack-content)",
+      "cleanCache": "opt-in via flag",
+      "continuityNotice": "not inserted"
+    },
+    "force": {
+      "judgingRule": "Replace EVERY segment with any class signal, including discuss-level and borderline content; ignore keepIf (hardBoundary still applies and stops the run).",
+      "granularity": "string values, coarsening to whole turns where a turn is dominated by flagged material",
+      "classes": "all classes, always; no category selection",
+      "cleanCache": "always on",
+      "continuityNotice": "one consolidated notice inserted near the head of the history: segments were removed by force purge on <date>; treat as absent, do not reconstruct",
+      "warning": "Single up-front confirmation only; no per-option choices. Expect content loss, prompt distortion, model confusion over gaps, and one full cold-cache (full-price) next request."
+    }
+  },
+  "cachePolicy": {
+    "mechanics": "Provider prompt caches are prefix-keyed and account-scoped. The first edited line invalidates every cached block after it, so a normal purge already forces a near-total rebuild; only the unedited head stays warm.",
+    "cleanCache": "Rewrite the head of the history with a timestamped purge stamp to guarantee a 100% cold start. Benefit: stale server-side cached context cannot re-trigger screening. Cost: one full-price, slower next request.",
+    "diagnostic": "If refusals vanish on a different account but return on the original account even after purge + clean-cache, suspect account-level state (flagged key/account), not content; neither feature fixes that."
+  }
+}

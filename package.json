@@ -1,0 +1,23 @@
+{
+  "name": "omp-purge",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "omp TUI slash command and standalone sanitizer that purges false-positive refusal triggers from session transcripts",
+  "main": "./src/index.ts",
+  "bin": {
+    "omp-purge": "./bin/purge.ts"
+  },
+  "omp": {
+    "extensions": [
+      "./src/extension.ts"
+    ]
+  },
+  "scripts": {
+    "test": "node --test test/*.test.ts",
+    "test:bun": "bun test"
+  },
+  "engines": {
+    "node": ">=22.18"
+  }
+}

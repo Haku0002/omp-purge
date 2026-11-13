@@ -1,0 +1,84 @@
+{
+  "version": "1.0.0",
+  "purpose": "Built-in small-model roster for the purge sanitizer, selectable via /purge auto (ordered profile) or /purge manual / /purge <model-id>. Users can override modelProfile and presets in ~/.omp/agent/omp-purge.json.",
+  "selectionRules": [
+    "Prefer small/fast models: the job is classification plus segment judgment, not generation.",
+    "Never pick a model from the same vendor whose screening is refusing the session when the crisis class is vendor-shaped (e.g. do not sanitize an Anthropic-shaped history with an Anthropic model if a cross-vendor option exists).",
+    "On provider capacity errors (e.g. 503 'No capacity available'), fail over to the next profile entry immediately instead of burning a long retry budget; capacity, not quality, was the binding failure in field tests.",
+    "If every preset fails, report and leave the session untouched (backup still exists)."
+  ],
+  "defaultProfile": [
+    "google/gemini-2.5-flash",
+    "deepseek/deepseek-chat",
+    "openai/gpt-4o-mini"
+  ],
+  "presets": [
+    {
+      "id": "google/gemini-2.5-flash",
+      "displayName": "Gemini 2.5 Flash",
+      "vendor": "google",
+      "tier": "flash",
+      "contextWindow": 1048576,
+      "role": "primary",
+      "strengths": "Fast, large context (whole session views), cheap; cross-vendor for non-Google refusals.",
+      "caveats": "Capacity pool can saturate at peak times; must fail over quickly.",
+      "fieldResult": "Primary small-model tier validated in pilot runs."
+    },
+    {
+      "id": "google/gemini-2.5-pro",
+      "displayName": "Gemini 2.5 Pro",
+      "vendor": "google",
+      "tier": "small-flagship",
+      "contextWindow": 1048576,
+      "role": "fallback",
+      "strengths": "Separate capacity pool from the flash tier; careful segment judgment (is-vs-discusses distinction).",
+      "caveats": "Costs more than flash; still a Google model, so for Google-shaped crises prefer a non-Google fallback next.",
+      "fieldResult": "Reliable fallback when flash pools are saturated."
+    },
+    {
+      "id": "deepseek/deepseek-chat",
+      "displayName": "DeepSeek Chat",
+      "vendor": "deepseek",
+      "tier": "flash",
+      "contextWindow": 131072,
+      "role": "fallback",
+      "strengths": "Very cheap and fast; independent screening posture when the flagged material is meta/policy text.",
+      "caveats": "Smaller context window than 1M-class models; verify counts carefully on long files.",
+      "fieldResult": "Recommended non-US cross-vendor fallback."
+    },
+    {
+      "id": "openai/gpt-4o-mini",
+      "displayName": "GPT-4o mini",
+      "vendor": "openai",
+      "tier": "flash",
+      "contextWindow": 128000,
+      "role": "manual-only",
+      "strengths": "Fast, widely configured across standard OpenAI-compatible setups, reliable structured JSON output.",
+      "caveats": "Smaller context window; subject to OpenAI moderation rules on extreme text.",
+      "fieldResult": "Standard OpenAI fallback."
+    },
+    {
+      "id": "mistral/mistral-small-latest",
+      "displayName": "Mistral Small",
+      "vendor": "mistral",
+      "tier": "small",
+      "contextWindow": 128000,
+      "role": "manual-only",
+      "strengths": "European provider, independent policy posture; solid instruction following for segment judgment.",
+      "caveats": "Smaller context window than 1M-class models.",
+      "fieldResult": "Optional cross-vendor pick."
+    },
+    {
+      "id": "anthropic/claude-haiku-4-5",
+      "displayName": "Claude Haiku 4.5",
+      "vendor": "anthropic",
+      "tier": "flash",
+      "contextWindow": 200000,
+      "role": "manual-only",
+      "strengths": "Fast instruction follower when the refusing vendor is non-Anthropic.",
+      "caveats": "Do not use for Anthropic-refusal histories.",
+      "fieldResult": "Available for non-Anthropic sessions."
+    }
+  ],
+  "manualModeNote": "In manual mode the TUI lists these presets (plus any models from ~/.omp/agent/omp-purge.json and the session's live model catalog) in its picker. Selecting one pins it for this run only; the stored default profile is unchanged."
+}
