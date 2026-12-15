@@ -392,3 +392,73 @@ test("agent_end skips auto-clean while TurnRecovery willContinue is true", async
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("overlay rewrites toolCall arguments and slice blocks without stripping middle historical errors", () => {
+  const msgs = [
+    { role: "user", content: "old task" },
+    { role: "assistant", stopReason: "error", errorMessage: "old network blip", content: [] },
+    { role: "user", content: "continue" },
+    {
+      role: "assistant",
+      stopReason: "toolUse",
+      content: [
+        { type: "text", text: "prefix\nFLAGGED_SLICE\nsuffix" },
+        {
+          type: "toolCall",
+          name: "write",
+          arguments: { path: "FLAGGED_EXACT", content: "FLAGGED_EXACT", nested: ["FLAGGED_EXACT"] },
+        },
+      ],
+    },
+    { role: "user", content: "retry me" },
+    { role: "assistant", stopReason: "refusal", content: [] },
+    { role: "user", content: "retry me" },
+  ];
+
+  const out = applyContextPurgeOverlay(msgs, {
+    stripTrailingErrorTurn: true,
+    dedupeRetriedUserPrompt: true,
+    pendingRewrites: [
+      { entryId: null, categoryId: "cyber-attack-content", oldText: "FLAGGED_EXACT", newText: "[sanitized 2026-12-15: cyber-attack-content]" },
+      { entryId: null, categoryId: "cyber-attack-content", oldText: "FLAGGED_SLICE", newText: "[sanitized 2026-12-15: cyber-attack-content]", isSlice: true },
+    ],
+  });
+
+  // Middle historical error turn (index 1) must stay intact; only trailing refusal + duplicate user prompt stripped.
+  assert.equal(out.length, 5);
+  assert.equal(out[1].stopReason, "error");
+  assert.equal(out[4].role, "user");
+
+  const parts = out[3].content as Array<Record<string, unknown>>;
+  assert.equal(parts[0].text, "prefix\n[sanitized 2026-12-15: cyber-attack-content]\nsuffix");
+  const args = parts[1].arguments as { path: string; content: string; nested: string[] };
+  assert.equal(args.path, "FLAGGED_EXACT");
+  assert.equal(args.content, "[sanitized 2026-12-15: cyber-attack-content]");
+  assert.equal(args.nested[0], "[sanitized 2026-12-15: cyber-attack-content]");
+});
+
+test("state file never persists raw oldText and --full-history flag parses cleanly", async () => {
+  const parsedFull = parsePurgeCommandArgs("--full-history --dry-run", () => false);
+  assert.equal(parsedFull.kind, "run");
+  if (parsedFull.kind === "run") {
+    assert.equal(parsedFull.scope, "full");
+    assert.equal(parsedFull.dryRun, true);
+  }
+
+  const dir = mkdtempSync(path.join(os.tmpdir(), "omp-purge-state-"));
+  try {
+    const sf = path.join(dir, "s.jsonl");
+    writeSampleTranscript(sf);
+    const h = makeHarness(sf);
+    // Simulate reload failure so in-memory pendingRewrites stay active
+    h.ctx.reload = async () => { throw new Error("reload unavailable"); };
+    await h.commands.get("purge")!.handler("", h.ctx);
+
+    const statePath = path.join(dir, "omp-purge.state.json");
+    const stateRaw = readFileSync(statePath, "utf8");
+    assert.ok(!stateRaw.includes("abliterated"), "flagged oldText must never be written to omp-purge.state.json");
+    assert.ok(!stateRaw.includes("Authorized pentest plan"), "flagged oldText must never be written to omp-purge.state.json");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

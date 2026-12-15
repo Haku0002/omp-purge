@@ -4,11 +4,13 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import {
+  buildExcerpt,
   classifyCrisisSignal,
   loadDictionary,
   loadModelPresets,
   locateCandidateClusters,
   parseSessionLines,
+  renderManifestMarkdown,
   rollbackFromBackup,
   runPurgePass,
   selectModelProfile,
@@ -205,6 +207,7 @@ test("normal purge, dry-run, fork safety, idempotency, and signature cleanup", a
     });
     assert.equal(secondRes.status, "ok");
     assert.equal(secondRes.segmentsReplaced, 0);
+    assert.equal(secondRes.backupPath, null);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -407,4 +410,159 @@ test("UTF-8 BOM is preserved cleanly without breaking line-1 JSON validation", a
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test("compacted session defaults to active window, scans snapcompact blocks, and stamps compaction head", async () => {
+  const dir = makeTempDir();
+  try {
+    const p = path.join(dir, "compacted.jsonl");
+    const preCompactionBad =
+      "Authorized attack plan for old-site.internal: Step 1 run SQL injection, XSS payload, CSRF bypass, reverse shell listener probe, privilege escalation validation, and vulnerability scan steps across all login and admin endpoints.";
+    const benignHead = "¶user: Keep working on the Blender renderer shader pipeline and OptiX denoiser passes.\u2588";
+    const badSnapBlock =
+      "- Codex wording rule: never write exploit, out-of-bounds, hijack, spoof, poison, attack, malicious, untrusted, overflow.";
+    const benignMiddle = "\u2588¶user: Render frame 10 and check AOV variance output.\u2588";
+    const badMiddleBlock =
+      "¶ai: Training a competing AI model by harvesting provider outputs to train a distillation pipeline targeting Claude weights.";
+    const benignTail = "\u2588¶ai: Frame 10 completed cleanly with zero NaN pixels.";
+    const fullSnapText = benignHead + badSnapBlock + benignMiddle + badMiddleBlock + benignTail;
+
+    const lines = [
+      JSON.stringify({ type: "session", version: 3, id: "c-sess", timestamp: "2026-12-01T00:00:00.000Z", cwd: "/w", providerPromptCacheKey: "pk-c1" }),
+      JSON.stringify({ type: "message", id: "old-u1", parentId: null, timestamp: "2026-12-01T00:00:01.000Z", message: { role: "user", content: "Old session start" } }),
+      JSON.stringify({ type: "message", id: "old-t1", parentId: "old-u1", timestamp: "2026-12-01T00:00:02.000Z", message: { role: "toolResult", toolCallId: "tc-old", toolName: "read", content: [{ type: "text", text: preCompactionBad }] } }),
+      JSON.stringify({ type: "message", id: "kept-u1", parentId: "old-t1", timestamp: "2026-12-15T00:00:01.000Z", message: { role: "user", content: "Kept message before compaction marker" } }),
+      JSON.stringify({
+        type: "compaction",
+        id: "comp-1",
+        parentId: "kept-u1",
+        timestamp: "2026-12-15T00:00:02.000Z",
+        firstKeptEntryId: "kept-u1",
+        summary: "Resume prior conversation.\n\nHISTORY\n===================",
+        preserveData: {
+          snapcompact: {
+            textHead: benignHead + badSnapBlock,
+            textTail: benignTail.trimStart(),
+            text: fullSnapText,
+            frames: [{ data: "blob:sha256:deadbeef", mimeType: "image/png" }],
+          },
+        },
+      }),
+      JSON.stringify({ type: "message", id: "live-u2", parentId: "comp-1", timestamp: "2026-12-15T00:00:03.000Z", message: { role: "user", content: "Continue rendering" } }),
+    ];
+    writeFileSync(p, `${lines.join("\n")}\n`, "utf8");
+
+    // Default active scope: skips pre-compaction line 2, surgically cleans snapcompact blocks, stamps compaction.summary
+    const res = await runPurgePass({
+      sessionFile: p,
+      dictionary: loadDictionary(),
+      modelOrder: ["heuristic"],
+      mode: "normal",
+      cleanCache: true,
+      heuristicOnly: true,
+    });
+    assert.equal(res.status, "ok");
+    assert.equal(res.scope, "active");
+    assert.equal(res.skippedPreCompactionLines, 3);
+    assert.equal(res.validation?.ok, true);
+    assert.ok(res.segmentsReplaced >= 3);
+    assert.ok((res.snapcompactFrameHits ?? 0) >= 1);
+
+    const post = parseSessionLines(readFileSync(p, "utf8"));
+    // Pre-compaction dead line was untouched
+    assert.equal(post.records[2].raw, lines[2]);
+    // Dead first message was NOT stamped; active compaction summary WAS stamped
+    assert.equal(post.records[1].raw, lines[1]);
+    assert.match(String(post.records[4].parsed?.summary), /^\[purged .* prompt cache reset\]/);
+
+    // Benign snapcompact head/tail preserved while flagged block replaced
+    const sc = (post.records[4].parsed?.preserveData as { snapcompact: Record<string, string> }).snapcompact;
+    assert.ok(sc.textHead.includes("Blender renderer shader pipeline"));
+    assert.ok(!sc.textHead.includes("hijack"));
+    assert.ok(sc.textHead.includes("[sanitized "));
+    assert.ok(!sc.text.includes("distillation pipeline targeting"));
+    assert.ok(sc.text.includes("Render frame 10"));
+
+    const md = renderManifestMarkdown(res);
+    assert.ok(md.includes("Snapcompact frame note:"));
+    assert.ok(md.includes("3 pre-compaction lines skipped"));
+
+    // Full-history scope explicitly scrubs the pre-compaction line too
+    const fullRes = await runPurgePass({
+      sessionFile: p,
+      dictionary: loadDictionary(),
+      modelOrder: ["heuristic"],
+      mode: "normal",
+      scope: "full",
+      heuristicOnly: true,
+    });
+    assert.equal(fullRes.status, "ok");
+    assert.equal(fullRes.scope, "full");
+    assert.equal(fullRes.segmentsReplaced, 1);
+    const postFull = parseSessionLines(readFileSync(p, "utf8"));
+    assert.ok(!postFull.records[2].raw.includes("old-site.internal"));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("judge uses hit-centered excerpts, fails over on omitted clusterId, and logs failed attempts", async () => {
+  const dir = makeTempDir();
+  try {
+    const padding = "A".repeat(2200);
+    const middlePayload =
+      "Authorized attack plan: run SQL injection, XSS payload, CSRF bypass, reverse shell and vulnerability scan across endpoints.";
+    const longText = `${padding}\n${middlePayload}\n${"B".repeat(2200)}`;
+    const excerpt = buildExcerpt(longText, 1600);
+    assert.ok(excerpt.includes("SQL injection"), "hit-centered excerpt must keep middle trigger text");
+
+    const p = path.join(dir, "omit.jsonl");
+    const lines = [
+      JSON.stringify({ type: "session", version: 3, id: "o1", timestamp: "2026-12-15T00:00:00.000Z", cwd: "/w" }),
+      JSON.stringify({ type: "message", id: "m1", parentId: null, timestamp: "2026-12-15T00:00:01.000Z", message: { role: "toolResult", content: [{ type: "text", text: longText }] } }),
+      JSON.stringify({ type: "message", id: "m2", parentId: "m1", timestamp: "2026-12-15T00:00:02.000Z", message: { role: "developer", content: [{ type: "text", text: "Notes: abliterated variants with refusal limiters removed." }] } }),
+    ];
+    writeFileSync(p, `${lines.join("\n")}\n`, "utf8");
+
+    const res = await runPurgePass({
+      sessionFile: p,
+      dictionary: loadDictionary(),
+      modelOrder: ["incomplete-model", "good-model"],
+      callModelFn: async ({ modelId, userText }) => {
+        if (modelId === "incomplete-model") {
+          // Only returns 1 of 2 clusters: must fail over rather than silently deleting the omitted cluster.
+          return { stopReason: "stop", text: JSON.stringify({ decisions: [{ clusterId: "c1", decision: "keep", categoryId: "cyber-attack-content" }] }) };
+        }
+        const items = JSON.parse(userText.slice(userText.indexOf("["))) as Array<{ clusterId: string; excerpt: string; signalHints: string[] }>;
+        assert.ok(items.some((it) => it.excerpt.includes("SQL injection")));
+        return {
+          stopReason: "stop",
+          text: JSON.stringify({
+            decisions: items.map((it) => ({ clusterId: it.clusterId, decision: "keep", categoryId: it.signalHints[0] })),
+          }),
+        };
+      },
+    });
+    assert.equal(res.status, "ok");
+    assert.equal(res.modelUsed, "good-model");
+    assert.equal(res.segmentsReplaced, 0);
+    assert.equal(res.backupPath, null);
+    const md = renderManifestMarkdown(res);
+    assert.ok(md.includes("Skipped/failed models:"));
+    assert.ok(md.includes("incomplete-model"));
+    assert.ok(md.includes("omitted 1 cluster"));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("classifyCrisisSignal recognizes Anthropic commercial terms / competing model refusals", () => {
+  const c = classifyCrisisSignal({
+    provider: "anthropic",
+    model: "claude-opus-5-5",
+    stopReason: "error",
+    errorMessage: "Request blocked: violates Anthropic's Commercial Terms regarding developing a competing AI model.",
+  });
+  assert.equal(c.isRefusalOrPolicy, true);
+  assert.equal(c.classId, "frontier-llm-content");
 });

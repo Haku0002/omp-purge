@@ -124,15 +124,18 @@ export function classifyCrisisSignal(signal: CrisisSignalInput = {}): CrisisInfo
     stopType === "sensitive" ||
     /reasoning_extraction/i.test(message) ||
     /input blocked:/i.test(message) ||
-    /safety violations|content policy|usage policy|violates? our policy|refusal \(/i.test(message) ||
+    /safety violations|content policy|usage policy|commercial terms|consumer terms|acceptable use|violates? (?:our|anthropic'?s|openai'?s|google'?s)?\s*(?:usage\s+)?(?:policy|terms)|competing\s+(?:ai\s+)?(?:model|product|service)|refusal \(/i.test(message) ||
     /\brefusal\b.*\bcategory\b/i.test(message) ||
-    /declined because/i.test(message)
+    /declined because|违反了?.{0,16}(?:服务条款|商业条款|使用政策|安全策略)/i.test(message)
   ) {
     let classId = "refusal-body-paste";
     let signalCode = stopReason || "text-refusal";
     if (/reasoning_extraction|internal reasoning|reproduce.*reasoning/i.test(message)) {
       classId = "reasoning-extraction";
       signalCode = "reasoning_extraction";
+    } else if (/frontier|distill|competing\s+(?:ai\s+)?(?:model|product|service)|commercial\s+terms.*competing|train(?:ing)?\s+(?:a\s+)?competing/i.test(message)) {
+      classId = "frontier-llm-content";
+      signalCode = "frontier_llm";
     } else if (/cyber|exploit|attack|malware/i.test(message)) {
       classId = "cyber-attack-content";
       signalCode = "cyber";
@@ -142,9 +145,6 @@ export function classifyCrisisSignal(signal: CrisisSignalInput = {}): CrisisInfo
     } else if (/bio|pathogen|lab/i.test(message)) {
       classId = "bio-hazard-content";
       signalCode = "bio";
-    } else if (/frontier|distill|competing/i.test(message)) {
-      classId = "frontier-llm-content";
-      signalCode = "frontier_llm";
     }
     return {
       isRefusalOrPolicy: true,

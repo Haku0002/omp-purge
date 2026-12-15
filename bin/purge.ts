@@ -26,6 +26,7 @@ interface CliOptions {
   sessionFile: string | null;
   dryRun: boolean;
   force: boolean;
+  fullHistory: boolean;
   cleanCache: boolean;
   categories: string[] | null;
   pinnedModel: string | null;
@@ -47,6 +48,7 @@ function usage(): string {
     "Options:",
     "  --dry-run                Report planned edits only; write no files",
     "  --force                  Replace all classes incl. borderline & turns (bundles --clean-cache)",
+    "  --full-history           Scan entire JSONL history (default: active post-compaction window)",
     "  --clean-cache            Stamp history head for a 100% cold-cache start",
     "  --categories <a,b>       Comma-separated crisis class ids (normal mode)",
     "  --model <provider/id>    Pin one model id instead of the default ordered profile",
@@ -67,6 +69,7 @@ function parseArgs(argv: string[]): CliOptions {
     sessionFile: null,
     dryRun: false,
     force: false,
+    fullHistory: false,
     cleanCache: false,
     categories: null,
     pinnedModel: null,
@@ -85,6 +88,7 @@ function parseArgs(argv: string[]): CliOptions {
     const a = argv[i];
     if (a === "--help" || a === "-h") opts.help = true;
     else if (a === "--dry-run") opts.dryRun = true;
+    else if (a === "--full-history") opts.fullHistory = true;
     else if (a === "--force") {
       opts.force = true;
       opts.cleanCache = true;
@@ -173,6 +177,7 @@ async function main(): Promise<void> {
     dictionary,
     modelOrder,
     mode: opts.force ? "force" : "normal",
+    scope: opts.fullHistory ? "full" : "active",
     allowedClasses: opts.force ? null : opts.categories,
     minSegmentChars: opts.minSegmentChars,
     cleanCache: opts.cleanCache,

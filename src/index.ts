@@ -11,17 +11,23 @@ export {
 
 export {
   parseSessionLines,
+  forEachFileLineSync,
+  scanSessionIndex,
   extractSessionMeta,
+  splitSnapcompactBlocks,
   collectProseRefs,
   isHardBoundarySignal,
+  findSignalMatchOffsets,
   matchSignalsForText,
   isDiscussOnlyHeuristic,
   locateCandidateClusters,
+  locateCandidateClustersFromFile,
   sha256Text,
 } from "./scanner.ts";
 
 export {
   isFailoverError,
+  buildExcerpt,
   buildJudgePromptPayload,
   parseJudgeJson,
   judgeClustersHeuristic,

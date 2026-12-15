@@ -1,5 +1,7 @@
 export type PurgeMode = "minimal" | "normal" | "force";
 
+export type PurgeScope = "active" | "full";
+
 export type PurgeStatus =
   | "ok"
   | "dry_run"
@@ -98,6 +100,10 @@ export interface SessionMeta {
   headerLineIndex: number;
   header: Record<string, unknown> | null;
   firstMessageLineIndex: number;
+  lastCompactionLineIndex?: number;
+  lastCompactionFirstKeptId?: string | null;
+  activeStartLineIndex?: number;
+  activeHeadLineIndex?: number;
 }
 
 export interface ProseRef {
@@ -106,6 +112,11 @@ export interface ProseRef {
   path: string;
   text: string;
   clearSignatureKeys?: string[];
+  /** When set, replaces only a sub-slice [sliceStart, sliceEnd) inside container[key] (used for snapcompact blocks). */
+  sliceStart?: number;
+  sliceEnd?: number;
+  /** True when the matched text resides in snapcompact.text outside textHead/textTail (pre-rendered PNG frames). */
+  inSnapcompactFrames?: boolean;
 }
 
 export interface CandidateOccurrence {
@@ -200,6 +211,7 @@ export interface InMemoryRewrite {
   oldText: string;
   newText: string;
   categoryId: string;
+  isSlice?: boolean;
 }
 
 export interface PurgePassOptions {
@@ -207,6 +219,7 @@ export interface PurgePassOptions {
   dictionary: PolicyDictionary;
   modelOrder: string[];
   mode?: PurgeMode;
+  scope?: PurgeScope;
   allowedClasses?: string[] | null;
   minSegmentChars?: number;
   includeBorderline?: boolean;
@@ -225,6 +238,10 @@ export interface PurgePassOptions {
 export interface PurgePassResult {
   status: PurgeStatus;
   mode: PurgeMode;
+  scope?: PurgeScope;
+  activeStartLine?: number;
+  skippedPreCompactionLines?: number;
+  snapcompactFrameHits?: number;
   dryRun: boolean;
   date: string;
   stamp: string;

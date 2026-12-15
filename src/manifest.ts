@@ -11,11 +11,22 @@ export function renderManifestMarkdown(result: PurgePassResult): string {
   lines.push("");
   lines.push(`- **Status:** ${result.status}`);
   lines.push(`- **Mode:** ${result.mode}${result.dryRun ? " (dry-run)" : ""}`);
+  if (result.scope) {
+    const scopeNote =
+      result.scope === "active" && (result.skippedPreCompactionLines ?? 0) > 0
+        ? `active (from line ${(result.activeStartLine ?? 0) + 1}; ${result.skippedPreCompactionLines} pre-compaction lines skipped)`
+        : result.scope;
+    lines.push(`- **Scope:** ${scopeNote}`);
+  }
   lines.push(`- **Target file:** \`${result.sessionFile}\``);
   if (result.backupPath) {
     lines.push(`- **Backup path:** \`${result.backupPath}\``);
   }
   lines.push(`- **Model used:** ${result.modelUsed || "none"}`);
+  const failedAttempts = (result.attempts || []).filter((a) => a.status === "failed");
+  if (failedAttempts.length > 0) {
+    lines.push(`- **Skipped/failed models:** ${failedAttempts.map((a) => `${a.model} (${a.reason || "failed"})`).join("; ")}`);
+  }
   lines.push(`- **Size (bytes):** ${result.preEditSize} -> ${result.postEditSize ?? result.preEditSize}`);
   lines.push(`- **Lines:** ${result.preLineCount} -> ${result.postLineCount ?? result.preLineCount} (appended during run: ${result.appendedLineCount ?? 0})`);
   lines.push(`- **Lines touched:** ${result.modifiedLineCount} (untouched lines byte-identical: ${result.validation?.stats?.untouchedChecked ?? result.preLineCount - result.modifiedLineCount})`);
@@ -42,12 +53,24 @@ export function renderManifestMarkdown(result: PurgePassResult): string {
     lines.push("");
     lines.push("- **Security note:** credential-shaped secrets were replaced; the backup copy still contains them, so rotate any real credentials.");
   }
+  if ((result.snapcompactFrameHits ?? 0) > 0) {
+    lines.push("");
+    lines.push(
+      `- **Snapcompact frame note:** ${result.snapcompactFrameHits} replaced segment(s) also appeared inside pre-rendered snapcompact PNG frames. The plain-text archive was updated for future compactions; if refusals persist immediately, run \`/handoff\` or start a fresh session.`,
+    );
+  }
 
   lines.push("");
   lines.push("## Validation & fork safety");
   lines.push("");
   if (result.dryRun) {
     lines.push("- Dry-run: no edits written, no backup created.");
+  } else if (result.modifiedLineCount === 0 && !result.backupPath && result.validation) {
+    lines.push("- No edits needed: original file untouched, no redundant backup written.");
+    lines.push(`- **Validation verdict:** ${result.validation.ok ? "PASS" : "FAIL"}`);
+    const fsStats = result.validation.stats.forkSafety;
+    lines.push(`- **Parent session untouched:** ${fsStats.parentUntouched ? "yes" : "NO"} (${fsStats.parentReason})`);
+    lines.push(`- **Companion storage untouched:** ${fsStats.companionUntouched ? "yes" : "NO"} (${fsStats.companionReason})`);
   } else if (result.validation) {
     lines.push(`- **Validation verdict:** ${result.validation.ok ? "PASS" : "FAIL"}`);
     lines.push(`- **Residual hits (replaced / unkept):** ${result.validation.stats.residualReplaced} / ${result.validation.stats.residualUnkept}`);

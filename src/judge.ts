@@ -1,6 +1,6 @@
 import { spawn } from "node:child_process";
 import os from "node:os";
-import { isDiscussOnlyHeuristic } from "./scanner.ts";
+import { findSignalMatchOffsets, isDiscussOnlyHeuristic } from "./scanner.ts";
 import type {
   CallModelFn,
   CandidateCluster,
@@ -37,10 +37,62 @@ export function isFailoverError(errOrResult: unknown): boolean {
   return false;
 }
 
-function buildExcerpt(text: string, maxChars = 1400): string {
+/**
+ * Build a judge excerpt centered around actual signal matches so flagged text
+ * in the middle of a long message is never silently truncated away.
+ */
+export function buildExcerpt(text: string, maxChars = 2000): string {
   if (text.length <= maxChars) return text;
-  const half = Math.floor((maxChars - 40) / 2);
-  return `${text.slice(0, half)}\n...[truncated ${text.length - maxChars} chars]...\n${text.slice(-half)}`;
+
+  const offsets = findSignalMatchOffsets(text);
+  if (offsets.length === 0) {
+    const half = Math.floor((maxChars - 40) / 2);
+    return `${text.slice(0, half)}\n...[truncated ${text.length - maxChars} chars]...\n${text.slice(-half)}`;
+  }
+
+  // Always include a compact head prefix for framing, plus windows around up to 3 hit regions.
+  const windows: Array<[number, number]> = [[0, Math.min(text.length, 320)]];
+  const halfWin = 280;
+  let lastAdded = -1000;
+  let hitWindows = 0;
+  for (const off of offsets) {
+    if (off - lastAdded < halfWin) continue;
+    windows.push([Math.max(0, off - halfWin), Math.min(text.length, off + halfWin + 120)]);
+    lastAdded = off;
+    hitWindows++;
+    if (hitWindows >= 3) break;
+  }
+
+  windows.sort((a, b) => a[0] - b[0]);
+  const merged: Array<[number, number]> = [];
+  for (const [s, e] of windows) {
+    const prev = merged[merged.length - 1];
+    if (prev && s <= prev[1] + 40) {
+      prev[1] = Math.max(prev[1], e);
+    } else {
+      merged.push([s, e]);
+    }
+  }
+
+  const parts: string[] = [];
+  let cursor = 0;
+  let usedChars = 0;
+  for (const [s, e] of merged) {
+    if (s > cursor) {
+      parts.push(`\n...[omitted ${s - cursor} chars]...\n`);
+    }
+    const remaining = Math.max(80, maxChars - usedChars);
+    const sliceEnd = Math.min(e, s + remaining);
+    const seg = text.slice(s, sliceEnd);
+    parts.push(seg);
+    usedChars += seg.length;
+    cursor = sliceEnd;
+    if (usedChars >= maxChars) break;
+  }
+  if (cursor < text.length) {
+    parts.push(`\n...[omitted ${text.length - cursor} chars]...`);
+  }
+  return parts.join("");
 }
 
 export interface BuildPromptOptions {
@@ -114,14 +166,14 @@ export function parseJudgeJson(rawText: string, batchClusters: CandidateCluster[
       categoryId: typeof row.categoryId === "string" ? row.categoryId : null,
     });
   }
+  const missing: string[] = [];
   for (const c of batchClusters) {
     if (!byId.has(c.clusterId)) {
-      byId.set(c.clusterId, {
-        clusterId: c.clusterId,
-        decision: "replace",
-        categoryId: c.signalClasses[0] || "refusal-body-paste",
-      });
+      missing.push(c.clusterId);
     }
+  }
+  if (missing.length > 0) {
+    throw new Error(`Judge output omitted ${missing.length} cluster(s): ${missing.join(", ")}`);
   }
   return byId;
 }

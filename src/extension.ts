@@ -20,11 +20,13 @@ import {
 import type {
   CallModelFn,
   CrisisInfo,
+  InMemoryRewrite,
   LadderSessionSlot,
   ModelPresetsDoc,
   PolicyDictionary,
   PurgeMode,
   PurgePassResult,
+  PurgeScope,
   SessionPurgeState,
 } from "./types.ts";
 
@@ -41,6 +43,7 @@ export type ParsedPurgeCommand =
   | {
       kind: "run";
       mode: PurgeMode;
+      scope?: PurgeScope;
       selection: "auto-profile" | "manual-picker" | "pinned";
       dryRun: boolean;
       cleanCache: boolean;
@@ -136,6 +139,7 @@ export function parsePurgeCommandArgs(
   }
 
   let mode: PurgeMode = "normal";
+  let scope: PurgeScope | undefined;
   let selection: "auto-profile" | "manual-picker" | "pinned" = "auto-profile";
   let dryRun = false;
   let cleanCache = false;
@@ -146,6 +150,8 @@ export function parsePurgeCommandArgs(
     const tok = tokens[i];
     if (tok === "--dry-run") {
       dryRun = true;
+    } else if (tok === "--full-history") {
+      scope = "full";
     } else if (tok === "--clean-cache") {
       cleanCache = true;
     } else if (tok === "clean" && tokens[i + 1] === "cache") {
@@ -167,7 +173,7 @@ export function parsePurgeCommandArgs(
       if (!valid) {
         return {
           kind: "error",
-          message: `Unknown /purge option or model '${tok}'. Use: /purge, /purge auto [on|off], /purge manual, /purge force, /purge clean cache, /purge --dry-run, or a configured <model-id>.`,
+          message: `Unknown /purge option or model '${tok}'. Use: /purge, /purge auto [on|off], /purge manual, /purge force, /purge clean cache, /purge --dry-run, /purge --full-history, or a configured <model-id>.`,
         };
       }
       selection = "pinned";
@@ -175,13 +181,13 @@ export function parsePurgeCommandArgs(
     } else {
       return {
         kind: "error",
-        message: `Unexpected /purge argument '${tok}'. Use: /purge, /purge auto [on|off], /purge manual, /purge force, /purge clean cache, /purge --dry-run, or <model-id>.`,
+        message: `Unexpected /purge argument '${tok}'. Use: /purge, /purge auto [on|off], /purge manual, /purge force, /purge clean cache, /purge --dry-run, /purge --full-history, or <model-id>.`,
       };
     }
   }
 
   if (mode === "force") categories = null;
-  return { kind: "run", mode, selection, dryRun, cleanCache, categories, pinnedModel };
+  return { kind: "run", mode, ...(scope ? { scope } : {}), selection, dryRun, cleanCache, categories, pinnedModel };
 }
 
 function extractTextFromMessage(message: Record<string, unknown> | undefined): string {
@@ -206,9 +212,60 @@ function extractLastUserText(messages: Array<Record<string, unknown>>): string |
   return null;
 }
 
+function rewriteStringWithMaps(
+  value: string,
+  exactMap: Map<string, string>,
+  sliceRewrites: Array<{ oldText: string; newText: string }>,
+): string {
+  const exact = exactMap.get(value);
+  if (exact !== undefined) return exact;
+  if (sliceRewrites.length === 0) return value;
+  let updated = value;
+  for (const rw of sliceRewrites) {
+    if (updated.includes(rw.oldText)) {
+      updated = updated.replaceAll(rw.oldText, rw.newText);
+    }
+  }
+  return updated;
+}
+
+function rewriteToolArgsValue(
+  val: unknown,
+  exactMap: Map<string, string>,
+  sliceRewrites: Array<{ oldText: string; newText: string }>,
+  keyName?: string,
+): { value: unknown; changed: boolean } {
+  if (typeof val === "string") {
+    if (keyName === "path") return { value: val, changed: false };
+    const next = rewriteStringWithMaps(val, exactMap, sliceRewrites);
+    return next !== val ? { value: next, changed: true } : { value: val, changed: false };
+  }
+  if (Array.isArray(val)) {
+    let changed = false;
+    const nextArr = val.map((item) => {
+      const r = rewriteToolArgsValue(item, exactMap, sliceRewrites);
+      if (r.changed) changed = true;
+      return r.value;
+    });
+    return changed ? { value: nextArr, changed: true } : { value: val, changed: false };
+  }
+  if (val && typeof val === "object") {
+    const obj = val as Record<string, unknown>;
+    let changed = false;
+    const copy: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(obj)) {
+      const r = rewriteToolArgsValue(v, exactMap, sliceRewrites, k);
+      if (r.changed) changed = true;
+      copy[k] = r.value;
+    }
+    return changed ? { value: copy, changed: true } : { value: val, changed: false };
+  }
+  return { value: val, changed: false };
+}
+
 /**
  * Apply sticky in-memory rewrites (used after auto-clean passes before a session reload)
- * and strip trailing failed assistant turns / duplicate retried user prompts.
+ * and strip only trailing failed assistant turns / duplicate retried user prompts.
  */
 export function applyContextPurgeOverlay(
   messages: Array<Record<string, unknown>>,
@@ -216,19 +273,39 @@ export function applyContextPurgeOverlay(
 ): Array<Record<string, unknown>> {
   const rewrites = Array.isArray(state.pendingRewrites) ? state.pendingRewrites : [];
   const rewriteMap = new Map<string, string>();
+  const sliceRewrites: Array<{ oldText: string; newText: string }> = [];
   for (const rw of rewrites) {
-    if (rw?.oldText && rw?.newText) rewriteMap.set(rw.oldText, rw.newText);
+    if (!rw?.oldText || !rw?.newText) continue;
+    rewriteMap.set(rw.oldText, rw.newText);
+    if (rw.isSlice) {
+      sliceRewrites.push({ oldText: rw.oldText, newText: rw.newText });
+    }
   }
 
   let list = Array.isArray(messages) ? messages : [];
 
-  if (state.stripTrailingErrorTurn) {
-    list = list.filter((m) => {
-      if (!m || m.role !== "assistant") return true;
+  if (state.stripTrailingErrorTurn && list.length > 0) {
+    const isErrorAssistant = (m: Record<string, unknown> | undefined): boolean => {
+      if (!m || m.role !== "assistant") return false;
       const sr = typeof m.stopReason === "string" ? m.stopReason : "";
-      const sd = m.stopDetails && typeof m.stopDetails === "object" && "type" in m.stopDetails ? m.stopDetails.type : "";
-      return sr !== "error" && sr !== "refusal" && sd !== "refusal" && sd !== "sensitive";
-    });
+      const sd =
+        m.stopDetails && typeof m.stopDetails === "object" && "type" in m.stopDetails
+          ? String(m.stopDetails.type)
+          : "";
+      return sr === "error" || sr === "refusal" || sd === "refusal" || sd === "sensitive";
+    };
+
+    let tailUserStart = list.length;
+    while (tailUserStart > 0 && list[tailUserStart - 1]?.role === "user") {
+      tailUserStart--;
+    }
+    let errStart = tailUserStart;
+    while (errStart > 0 && isErrorAssistant(list[errStart - 1])) {
+      errStart--;
+    }
+    if (errStart < tailUserStart) {
+      list = [...list.slice(0, errStart), ...list.slice(tailUserStart)];
+    }
   }
 
   if (state.dedupeRetriedUserPrompt) {
@@ -248,8 +325,8 @@ export function applyContextPurgeOverlay(
   return list.map((msg) => {
     if (!msg || typeof msg !== "object") return msg;
     if (typeof msg.content === "string") {
-      const next = rewriteMap.get(msg.content);
-      return next !== undefined ? { ...msg, content: next } : msg;
+      const next = rewriteStringWithMaps(msg.content, rewriteMap, sliceRewrites);
+      return next !== msg.content ? { ...msg, content: next } : msg;
     }
     if (Array.isArray(msg.content)) {
       let changed = false;
@@ -257,8 +334,8 @@ export function applyContextPurgeOverlay(
         if (!part || typeof part !== "object") return part;
         const rec = part as Record<string, unknown>;
         if (rec.type === "text" && typeof rec.text === "string") {
-          const next = rewriteMap.get(rec.text);
-          if (next !== undefined) {
+          const next = rewriteStringWithMaps(rec.text, rewriteMap, sliceRewrites);
+          if (next !== rec.text) {
             changed = true;
             const copy = { ...rec, text: next };
             delete copy.textSignature;
@@ -266,13 +343,20 @@ export function applyContextPurgeOverlay(
           }
         }
         if (rec.type === "thinking" && typeof rec.thinking === "string") {
-          const next = rewriteMap.get(rec.thinking);
-          if (next !== undefined) {
+          const next = rewriteStringWithMaps(rec.thinking, rewriteMap, sliceRewrites);
+          if (next !== rec.thinking) {
             changed = true;
             const copy = { ...rec, thinking: next };
             delete copy.thinkingSignature;
             delete copy.signature;
             return copy;
+          }
+        }
+        if (rec.type === "toolCall" && rec.arguments && typeof rec.arguments === "object") {
+          const rewritten = rewriteToolArgsValue(rec.arguments, rewriteMap, sliceRewrites);
+          if (rewritten.changed) {
+            changed = true;
+            return { ...rec, arguments: rewritten.value };
           }
         }
         return part;
@@ -330,6 +414,8 @@ export default function ompPurgeExtension(pi: ExtensionAPI, deps: ExtensionRunti
   }
   const ladder = new AutoLadderController(ladderMap);
   const activePurges = new Map<string, Promise<PurgePassResult>>();
+  // Kept strictly in-memory so flagged `oldText` is never persisted to omp-purge.state.json (DESIGN §2.4).
+  const inMemoryRewritesBySession = new Map<string, InMemoryRewrite[]>();
   let cachedModels: HostModel[] = [];
   let activeSessionKey = "default";
 
@@ -351,22 +437,46 @@ export default function ompPurgeExtension(pi: ExtensionAPI, deps: ExtensionRunti
     return persisted.sessions[key];
   };
 
+  const isNonDefaultPersisted = (s: SessionPurgeState): boolean =>
+    Boolean(
+      s.autoOnError ||
+      s.ladderAttempt > 0 ||
+      s.lastError ||
+      s.pendingCleanCacheStamp ||
+      s.stripTrailingErrorTurn ||
+      s.dedupeRetriedUserPrompt,
+    );
+
   const saveState = (): void => {
     for (const [k, v] of ladderMap.entries()) {
       const s = getSessionState(k);
       s.ladderAttempt = v.attempt;
       s.lastError = v.lastError;
     }
-    saveJsonSafe(stateFile, persisted);
+    const diskSessions: Record<string, SessionPurgeState> = {};
+    for (const [k, s] of Object.entries(persisted.sessions)) {
+      if (!s || !isNonDefaultPersisted(s)) {
+        delete persisted.sessions[k];
+        continue;
+      }
+      diskSessions[k] = { ...s, pendingRewrites: [] };
+    }
+    saveJsonSafe(stateFile, { sessions: diskSessions });
   };
 
   const resolveModelInContext = (ctx: ExtensionContext | null, modelId: string): HostModel | null => {
     if (!ctx?.models) return null;
     const direct = ctx.models.resolve(modelId);
     if (direct) return direct;
-    if (modelId.includes("/")) {
-      const bare = modelId.split("/").slice(1).join("/");
-      return ctx.models.resolve(bare) ?? null;
+    const bare = modelId.includes("/") ? modelId.split("/").slice(1).join("/") : modelId;
+    if (bare !== modelId) {
+      const byBare = ctx.models.resolve(bare);
+      if (byBare) return byBare;
+    }
+    const list = ctx.models.list?.() || [];
+    for (const m of list) {
+      const fullId = m.provider && m.id ? `${m.provider}/${m.id}` : m.id;
+      if (fullId === modelId || m.id === modelId || m.id === bare) return m;
     }
     return null;
   };
@@ -446,6 +556,7 @@ export default function ompPurgeExtension(pi: ExtensionAPI, deps: ExtensionRunti
     ctx: ExtensionContext,
     runOpts: {
       mode?: PurgeMode;
+      scope?: PurgeScope;
       allowedClasses?: string[] | null;
       includeBorderline?: boolean;
       cleanCache?: boolean;
@@ -508,6 +619,7 @@ export default function ompPurgeExtension(pi: ExtensionAPI, deps: ExtensionRunti
           dictionary,
           modelOrder,
           mode: runOpts.mode ?? "normal",
+          scope: runOpts.scope ?? "active",
           allowedClasses: runOpts.allowedClasses ?? null,
           minSegmentChars: userCfg.minSegmentChars ?? 200,
           includeBorderline: runOpts.includeBorderline === true || runOpts.mode === "force",
@@ -535,7 +647,8 @@ export default function ompPurgeExtension(pi: ExtensionAPI, deps: ExtensionRunti
             st.pendingCleanCacheStamp = result.stamp;
           }
           if (result.inMemoryRewrites.length > 0) {
-            st.pendingRewrites = [...st.pendingRewrites, ...result.inMemoryRewrites];
+            const prev = inMemoryRewritesBySession.get(key) ?? [];
+            inMemoryRewritesBySession.set(key, [...prev, ...result.inMemoryRewrites]);
           }
           saveState();
         }
@@ -579,6 +692,7 @@ export default function ompPurgeExtension(pi: ExtensionAPI, deps: ExtensionRunti
       items.push(
         { value: "clean cache", label: "clean cache", description: "normal purge + cold-start prompt cache reset" },
         { value: "--dry-run", label: "--dry-run", description: "locate + judge + report only, no edits" },
+        { value: "--full-history", label: "--full-history", description: "scan full JSONL history including pre-compaction turns" },
         { value: "force", label: "force", description: "⚠ replace all borderline & turn material (bundles clean-cache)" },
       );
       if (!p) return items;
@@ -629,6 +743,7 @@ export default function ompPurgeExtension(pi: ExtensionAPI, deps: ExtensionRunti
       await ctx.waitForIdle();
       const result = await executePurgeForContext(ctx, {
         mode: parsed.mode,
+        scope: parsed.scope ?? "active",
         allowedClasses: parsed.categories,
         cleanCache: parsed.cleanCache,
         dryRun: parsed.dryRun,
@@ -646,10 +761,10 @@ export default function ompPurgeExtension(pi: ExtensionAPI, deps: ExtensionRunti
         return;
       }
 
-      if (!parsed.dryRun && result.status === "ok" && typeof ctx.reload === "function") {
+      if (!parsed.dryRun && result.status === "ok" && result.modifiedLineCount > 0 && typeof ctx.reload === "function") {
         try {
           await ctx.reload();
-          st.pendingRewrites = [];
+          inMemoryRewritesBySession.delete(key);
           st.stripTrailingErrorTurn = false;
           st.dedupeRetriedUserPrompt = false;
           saveState();
@@ -670,12 +785,14 @@ export default function ompPurgeExtension(pi: ExtensionAPI, deps: ExtensionRunti
   });
 
   pi.on("context", (event, ctx) => {
-    const st = getSessionState(resolveSessionKey(ctx));
-    if (st.pendingRewrites.length === 0 && !st.stripTrailingErrorTurn && !st.dedupeRetriedUserPrompt) {
+    const key = resolveSessionKey(ctx);
+    const st = getSessionState(key);
+    const pendingRewrites = inMemoryRewritesBySession.get(key) ?? [];
+    if (pendingRewrites.length === 0 && !st.stripTrailingErrorTurn && !st.dedupeRetriedUserPrompt) {
       return undefined;
     }
     const msgs = Array.isArray(event.messages) ? (event.messages as Array<Record<string, unknown>>) : [];
-    return { messages: applyContextPurgeOverlay(msgs, st) };
+    return { messages: applyContextPurgeOverlay(msgs, { ...st, pendingRewrites }) };
   });
 
   pi.on("before_provider_request", (event, ctx) => {
@@ -709,6 +826,7 @@ export default function ompPurgeExtension(pi: ExtensionAPI, deps: ExtensionRunti
 
     if ((stopReason === "stop" || stopReason === "toolUse") && !isPolicyStop) {
       ladder.reset(key);
+      inMemoryRewritesBySession.delete(key);
       st.stripTrailingErrorTurn = false;
       st.dedupeRetriedUserPrompt = false;
       saveState();
