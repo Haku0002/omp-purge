@@ -2,7 +2,7 @@
 
 A slash command for the omp terminal client that sanitizes the **current**
 conversation's stored history when the conversation starts tripping provider-side
-false-positive refusals.
+false-positive refusals. Especially for Anthr*pic models.
 ## Documentation
 
 - [docs/DESIGN.md](docs/DESIGN.md) — framework design, invariants, architecture
