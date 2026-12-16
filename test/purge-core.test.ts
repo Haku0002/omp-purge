@@ -9,6 +9,7 @@ import {
   loadDictionary,
   loadModelPresets,
   locateCandidateClusters,
+  matchSignalsForText,
   parseSessionLines,
   renderManifestMarkdown,
   rollbackFromBackup,
@@ -556,13 +557,19 @@ test("judge uses hit-centered excerpts, fails over on omitted clusterId, and log
   }
 });
 
-test("classifyCrisisSignal recognizes Anthropic commercial terms / competing model refusals", () => {
+test("classifyCrisisSignal and scanner recognize verbatim Anthropic frontier_llm Terms of Service refusals", () => {
+  const verbatim =
+    "Refusal (frontier_llm): This request was blocked as our automated systems flagged that it may violate Anthropic's Terms of Service restrictions on developing competing model products. To learn more, visit https://www.anthropic.com/legal/commercial-terms.";
   const c = classifyCrisisSignal({
-    provider: "anthropic",
-    model: "claude-opus-5-5",
-    stopReason: "error",
-    errorMessage: "Request blocked: violates Anthropic's Commercial Terms regarding developing a competing AI model.",
+    provider: "mzk1",
+    model: "claude-fable-5-2",
+    stopReason: "refusal",
+    errorMessage: verbatim,
   });
   assert.equal(c.isRefusalOrPolicy, true);
   assert.equal(c.classId, "frontier-llm-content");
+
+  const hits = matchSignalsForText(verbatim);
+  assert.ok(hits.includes("refusal-body-paste"));
+  assert.ok(hits.includes("frontier-llm-content"));
 });
